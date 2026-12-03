@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.88-slim-bookworm AS builder
+FROM rust:1.89-slim-bookworm AS builder
 
 # Install OpenSSL for VAPID key generation
 RUN apt-get update && apt-get install -y pkg-config libssl-dev
