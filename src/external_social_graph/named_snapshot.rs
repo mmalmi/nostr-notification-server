@@ -5,8 +5,13 @@ use hashtree_resolver::RootResolver;
 use nostr_sdk::prelude::{FromBech32, PublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{collections::BTreeMap, env, error::Error, io, sync::Arc, thread};
+use std::{env, error::Error, fs, io, thread};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -15,7 +20,8 @@ const MAX_GRAPH_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 const NAME_WINDOW: Duration = Duration::from_secs(5);
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(300);
+const PREFETCH_CONCURRENCY: usize = 6;
 const GRAPH_FILE: &str = "social-graph.bin";
 
 #[derive(Clone)]
@@ -48,15 +54,18 @@ pub(super) struct NamedSnapshot {
     directory: String,
     relays: Vec<String>,
     endpoint: Url,
+    cache_dir: Option<PathBuf>,
 }
 
 impl NamedSnapshot {
-    pub(super) fn from_env(source: &str) -> Result<Self> {
-        Self::new(
+    pub(super) fn from_env(source: &str, cache_dir: Option<PathBuf>) -> Result<Self> {
+        let mut snapshot = Self::new(
             source,
             &env::var("NNS_HASHTREE_RELAYS")?,
             &env::var("NNS_HASHTREE_BLOSSOM_URL")?,
-        )
+        )?;
+        snapshot.cache_dir = cache_dir;
+        Ok(snapshot)
     }
 
     fn new(source: &str, relays: &str, blossom: &str) -> Result<Self> {
@@ -105,6 +114,7 @@ impl NamedSnapshot {
             directory: directory.to_owned(),
             relays,
             endpoint,
+            cache_dir: None,
         })
     }
 
@@ -156,10 +166,16 @@ impl NamedSnapshot {
             .read_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(60))
             .build()?;
-        let tree = HashTree::new(HashTreeConfig::new(Arc::new(BlossomReader {
+        if let Some(cache_dir) = &self.cache_dir {
+            let _ = fs::create_dir_all(cache_dir);
+        }
+        let reader = Arc::new(BlossomReader {
             endpoint: self.endpoint.clone(),
             http,
-        })));
+            cache_dir: self.cache_dir.clone(),
+            accessed_blocks: Mutex::new(HashSet::new()),
+        });
+        let tree = HashTree::new(HashTreeConfig::new(reader.clone()));
         let root = if self.directory.is_empty() {
             cid.clone()
         } else {
@@ -167,17 +183,27 @@ impl NamedSnapshot {
                 .await?
                 .ok_or("missing graph directory")?
         };
-        let manifest = read_member(&tree, &root, "manifest.json", MAX_MANIFEST_BYTES).await?;
+        let manifest =
+            read_member(&tree, &reader, &root, "manifest.json", MAX_MANIFEST_BYTES, false).await?;
         let manifest: Manifest = serde_json::from_slice(&manifest)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let entry = manifest.validate(previous, now)?;
         let data = if previous.is_some_and(|old| &old.graph == entry) {
             None
         } else {
-            let bytes = read_member(&tree, &root, GRAPH_FILE, entry.size).await?;
+            let bytes = read_member(
+                &tree,
+                &reader,
+                &root,
+                GRAPH_FILE,
+                entry.size,
+                self.cache_dir.is_some(),
+            )
+            .await?;
             if bytes.len() as u64 != entry.size || to_hex(&Sha256::digest(&bytes)) != entry.sha256 {
                 return Err("graph size or digest differs from signed tree manifest".into());
             }
+            reader.prune_unused_cache_blocks();
             Some(bytes)
         };
         Ok((
@@ -227,32 +253,75 @@ impl Manifest {
     }
 }
 
-async fn read_member<S: Store>(
-    tree: &HashTree<S>,
+async fn read_member(
+    tree: &HashTree<BlossomReader>,
+    reader: &Arc<BlossomReader>,
     root: &Cid,
     name: &str,
     limit: u64,
+    prefetch: bool,
 ) -> Result<Vec<u8>> {
     let file = tree
         .resolve_path(root, name)
         .await?
         .ok_or_else(|| format!("missing {name} in graph tree"))?;
+    if prefetch {
+        prefetch_tree_chunks(tree, reader, &file).await?;
+    }
     tree.get(&file, Some(limit))
         .await?
         .ok_or_else(|| format!("missing {name} content").into())
 }
 
+async fn prefetch_tree_chunks(
+    tree: &HashTree<BlossomReader>,
+    reader: &Arc<BlossomReader>,
+    file: &Cid,
+) -> Result<()> {
+    let Ok(Some(node)) = tree.get_tree_node_by_cid(file).await else {
+        return Ok(());
+    };
+    if node.links.len() <= 1 {
+        return Ok(());
+    }
+    let semaphore = Arc::new(Semaphore::new(PREFETCH_CONCURRENCY));
+    let mut tasks = JoinSet::new();
+    for link in node.links {
+        let permit = semaphore.clone().acquire_owned().await?;
+        let reader = reader.clone();
+        let hash = link.hash;
+        tasks.spawn(async move {
+            let _permit = permit;
+            reader.get(&hash).await.map(|_| ())
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result??;
+    }
+    Ok(())
+}
+
 struct BlossomReader {
     endpoint: Url,
     http: reqwest::Client,
+    cache_dir: Option<PathBuf>,
+    accessed_blocks: Mutex<HashSet<String>>,
 }
 
 #[async_trait]
 impl Store for BlossomReader {
     async fn get(&self, hash: &Hash) -> std::result::Result<Option<Vec<u8>>, StoreError> {
+        let hex_hash = to_hex(hash);
+        if let Ok(mut accessed) = self.accessed_blocks.lock() {
+            accessed.insert(hex_hash.clone());
+        }
+        if let Some(cached) = self.read_cached_block(hash, &hex_hash).await {
+            return Ok(Some(cached));
+        }
+
         let url = self
             .endpoint
-            .join(&format!("{}.bin", to_hex(hash)))
+            .join(&format!("{hex_hash}.bin"))
             .map_err(|e| StoreError::Other(e.to_string()))?;
         let mut last_error = None;
         for attempt in 0..3u32 {
@@ -260,7 +329,11 @@ impl Store for BlossomReader {
                 tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
             }
             match self.fetch_block_once(hash, &url).await {
-                Ok(result) => return Ok(result),
+                Ok(Some(data)) => {
+                    self.write_cached_block(&hex_hash, &data).await;
+                    return Ok(Some(data));
+                }
+                Ok(None) => return Ok(None),
                 Err((error, retryable)) if retryable && attempt < 2 => {
                     last_error = Some(error);
                 }
@@ -281,6 +354,43 @@ impl Store for BlossomReader {
 }
 
 impl BlossomReader {
+    async fn read_cached_block(&self, hash: &Hash, hex_hash: &str) -> Option<Vec<u8>> {
+        let cache_dir = self.cache_dir.as_ref()?;
+        let path = cache_dir.join(format!("{hex_hash}.bin"));
+        let data = tokio::fs::read(&path).await.ok()?;
+        if data.len() > MAX_BLOCK_BYTES || !hashtree_core::verify(hash, &data) {
+            let _ = tokio::fs::remove_file(&path).await;
+            return None;
+        }
+        Some(data)
+    }
+
+    async fn write_cached_block(&self, hex_hash: &str, data: &[u8]) {
+        let Some(cache_dir) = &self.cache_dir else {
+            return;
+        };
+        let final_path = cache_dir.join(format!("{hex_hash}.bin"));
+        let tmp_path = cache_dir.join(format!("{hex_hash}.bin.tmp-{}", std::process::id()));
+        if tokio::fs::write(&tmp_path, data).await.is_ok() {
+            if tokio::fs::rename(&tmp_path, &final_path).await.is_err() {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+            }
+        }
+    }
+
+    fn prune_unused_cache_blocks(&self) {
+        let Some(cache_dir) = &self.cache_dir else {
+            return;
+        };
+        let Ok(accessed) = self.accessed_blocks.lock() else {
+            return;
+        };
+        if accessed.is_empty() {
+            return;
+        }
+        prune_cache_dir(cache_dir, &accessed);
+    }
+
     async fn fetch_block_once(
         &self,
         hash: &Hash,
@@ -320,6 +430,25 @@ impl BlossomReader {
             ));
         }
         Ok(Some(data))
+    }
+}
+
+fn prune_cache_dir(cache_dir: &Path, keep_hashes: &HashSet<String>) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(hex) = name.strip_suffix(".bin") {
+            if !keep_hashes.contains(hex) {
+                let _ = fs::remove_file(&path);
+            }
+        } else if name.contains(".bin.tmp-") {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -457,17 +586,45 @@ mod tests {
             "htree://{}/social-graph",
             signer.public_key().to_bech32().unwrap()
         );
-        let source = NamedSnapshot::new(&uri, &relays, &origin).unwrap();
+        let cache_dir =
+            std::env::temp_dir().join(format!("nns-hashtree-cache-{}", uuid::Uuid::new_v4()));
+        let mut source = NamedSnapshot::new(&uri, &relays, &origin).unwrap();
+        source.cache_dir = Some(cache_dir.clone());
         let root = "01".repeat(32);
         let friend = "02".repeat(32);
         let next = "03".repeat(32);
         let policy = ExternalSocialGraph::open_named(source, &root).unwrap();
         assert!(policy.is_pubkey_in_graph(&friend).unwrap());
         let initial = gets.load(Ordering::SeqCst);
+        assert!(initial > 0);
+        // Reopening with the same verified disk cache must make zero Blossom GETs.
+        let mut cached_source = NamedSnapshot::new(&uri, &relays, &origin).unwrap();
+        cached_source.cache_dir = Some(cache_dir.clone());
+        let cached_policy = ExternalSocialGraph::open_named(cached_source, &root).unwrap();
+        assert!(cached_policy.is_pubkey_in_graph(&friend).unwrap());
+        assert_eq!(gets.load(Ordering::SeqCst), initial);
+        drop(cached_policy);
+
+        // Corrupting a cached block must fail verification and self-heal from Blossom.
+        let any_cached = fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().ends_with(".bin"))
+            .unwrap()
+            .path();
+        fs::write(&any_cached, b"corrupted").unwrap();
+        let mut healed_source = NamedSnapshot::new(&uri, &relays, &origin).unwrap();
+        healed_source.cache_dir = Some(cache_dir.clone());
+        let healed_policy = ExternalSocialGraph::open_named(healed_source, &root).unwrap();
+        assert!(healed_policy.is_pubkey_in_graph(&friend).unwrap());
+        assert!(gets.load(Ordering::SeqCst) > initial);
+        drop(healed_policy);
+
+        let after_heal = gets.load(Ordering::SeqCst);
         assert!(!policy.refresh(&uri, &root).unwrap());
-        assert_eq!(gets.load(Ordering::SeqCst), initial);
+        assert_eq!(gets.load(Ordering::SeqCst), after_heal);
         assert!(!policy.refresh_async(&uri, &root).await.unwrap());
-        assert_eq!(gets.load(Ordering::SeqCst), initial);
+        assert_eq!(gets.load(Ordering::SeqCst), after_heal);
         let replace = |event| {
             *current.write().unwrap() = event;
         };
@@ -483,5 +640,6 @@ mod tests {
         assert!(policy.is_pubkey_in_graph(&next).unwrap());
         relay_task.abort();
         http_task.abort();
+        let _ = fs::remove_dir_all(cache_dir);
     }
 }

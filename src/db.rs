@@ -216,11 +216,18 @@ impl DbHandler {
             Box::new(std::io::Error::other(err_string)) as Box<dyn StdError + Send + Sync>
         })?;
 
+        let hashtree_cache_dir = std::path::Path::new(&settings.db_path).join("hashtree-blocks");
         let external_social_graph = settings
             .social_graph_snapshot_path
             .as_deref()
             .filter(|path| !path.trim().is_empty())
-            .map(|path| ExternalSocialGraph::open(path, &root_hex))
+            .map(|path| {
+                ExternalSocialGraph::open_with_cache_dir(
+                    path,
+                    &root_hex,
+                    Some(hashtree_cache_dir.clone()),
+                )
+            })
             .transpose()?;
 
         let handler = Self {

@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod named_snapshot;
@@ -185,8 +185,16 @@ impl Error for ExternalSocialGraphOpenError {
 
 impl ExternalSocialGraph {
     pub fn open(source: &str, root_pubkey: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::open_with_cache_dir(source, root_pubkey, None)
+    }
+
+    pub fn open_with_cache_dir(
+        source: &str,
+        root_pubkey: &str,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         if source.starts_with("htree://") {
-            return Self::open_named(NamedSnapshot::from_env(source)?, root_pubkey);
+            return Self::open_named(NamedSnapshot::from_env(source, cache_dir)?, root_pubkey);
         }
         if source.starts_with("http://") {
             return Self::from_social_graph_url(source, root_pubkey);
