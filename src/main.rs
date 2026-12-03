@@ -113,13 +113,12 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     break;
                 }
                 let Some(db) = db.upgrade() else { break };
-                let source = source.clone();
-                match tokio::task::spawn_blocking(move || db.refresh_social_graph(&source)).await {
-                    Ok(Ok(())) => info!("Refreshed notification social graph"),
-                    Ok(Err(error)) => error!(
+                match db.refresh_social_graph_async(&source).await {
+                    Ok(true) => info!("Refreshed notification social graph"),
+                    Ok(false) => debug!("Notification social graph unchanged"),
+                    Err(error) => error!(
                         "Social graph refresh failed; retaining last complete snapshot: {error}"
                     ),
-                    Err(error) => error!("Social graph refresh task failed: {error}"),
                 }
             }
         });

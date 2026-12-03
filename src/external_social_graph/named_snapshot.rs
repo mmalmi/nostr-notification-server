@@ -48,6 +48,7 @@ pub(super) struct NamedSnapshot {
     directory: String,
     relays: Vec<String>,
     endpoint: Url,
+    http: reqwest::Client,
 }
 
 impl NamedSnapshot {
@@ -100,11 +101,15 @@ impl NamedSnapshot {
                 .map_err(|_| "invalid Blossom path")?
                 .push("");
         }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()?;
         Ok(Self {
             name: format!("{publisher}/{tree}"),
             directory: directory.to_owned(),
             relays,
             endpoint,
+            http,
         })
     }
 
@@ -112,22 +117,25 @@ impl NamedSnapshot {
         &self,
         previous: Option<&Generation>,
     ) -> Result<(Generation, Option<Vec<u8>>)> {
-        // The same synchronous database API is used outside Tokio, on startup
-        // inside Tokio, and on its blocking refresh worker.
+        // The same synchronous database API is used outside Tokio and on startup.
         thread::scope(|scope| {
             scope
                 .spawn(|| {
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?
-                        .block_on(async {
-                            tokio::time::timeout(REFRESH_TIMEOUT, self.fetch_generation(previous))
-                                .await?
-                        })
+                        .block_on(self.fetch_async(previous))
                 })
                 .join()
                 .map_err(|_| io::Error::other("Hashtree reader thread stopped"))?
         })
+    }
+
+    pub(super) async fn fetch_async(
+        &self,
+        previous: Option<&Generation>,
+    ) -> Result<(Generation, Option<Vec<u8>>)> {
+        tokio::time::timeout(REFRESH_TIMEOUT, self.fetch_generation(previous)).await?
     }
 
     async fn fetch_generation(
@@ -145,12 +153,9 @@ impl NamedSnapshot {
         if let Some(current) = previous.filter(|current| current.cid == cid) {
             return Ok((current.clone(), None));
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()?;
         let tree = HashTree::new(HashTreeConfig::new(Arc::new(BlossomReader {
             endpoint: self.endpoint.clone(),
-            http,
+            http: self.http.clone(),
         })));
         let root = if self.directory.is_empty() {
             cid.clone()
@@ -422,7 +427,9 @@ mod tests {
         let policy = ExternalSocialGraph::open_named(source, &root).unwrap();
         assert!(policy.is_pubkey_in_graph(&friend).unwrap());
         let initial = gets.load(Ordering::SeqCst);
-        policy.refresh(&uri, &root).unwrap();
+        assert!(!policy.refresh(&uri, &root).unwrap());
+        assert_eq!(gets.load(Ordering::SeqCst), initial);
+        assert!(!policy.refresh_async(&uri, &root).await.unwrap());
         assert_eq!(gets.load(Ordering::SeqCst), initial);
         let replace = |event| {
             *current.write().unwrap() = event;
@@ -431,7 +438,7 @@ mod tests {
         assert!(policy.refresh(&uri, &root).is_err());
         assert!(policy.is_pubkey_in_graph(&friend).unwrap());
         replace(publish(store.clone(), &signer, &graph(3), 7, false).await);
-        policy.refresh(&uri, &root).unwrap();
+        assert!(policy.refresh_async(&uri, &root).await.unwrap());
         assert!(policy.is_pubkey_in_graph(&next).unwrap());
         assert!(!policy.is_pubkey_in_graph(&friend).unwrap());
         replace(publish(store, &signer, &graph(2), 5, false).await);

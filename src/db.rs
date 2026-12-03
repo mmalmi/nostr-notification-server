@@ -13,7 +13,80 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fs;
+use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Default)]
+struct SubscriptionWatchIndex {
+    subscribers: HashMap<String, usize>,
+    authors: HashMap<String, usize>,
+    p_tags: HashMap<String, usize>,
+}
+
+impl SubscriptionWatchIndex {
+    fn add_subscription(&mut self, owner_pubkey: &str, subscription: &Subscription) {
+        Self::update_subscription(self, owner_pubkey, subscription, true);
+    }
+
+    fn remove_subscription(&mut self, owner_pubkey: &str, subscription: &Subscription) {
+        Self::update_subscription(self, owner_pubkey, subscription, false);
+    }
+
+    fn update_subscription(
+        &mut self,
+        owner_pubkey: &str,
+        subscription: &Subscription,
+        add: bool,
+    ) {
+        let mut subscribers = HashSet::new();
+        if !owner_pubkey.is_empty() {
+            subscribers.insert(owner_pubkey);
+        }
+        if !subscription.subscriber.is_empty() {
+            subscribers.insert(subscription.subscriber.as_str());
+        }
+        for key in subscribers {
+            Self::adjust_count(&mut self.subscribers, key, add);
+        }
+
+        let mut authors = HashSet::new();
+        let mut p_tags = HashSet::new();
+        for filter in subscription.effective_filters() {
+            if let Some(filter_authors) = &filter.authors {
+                for author in filter_authors {
+                    authors.insert(author.as_str());
+                }
+            }
+            if let Some(filter_p_tags) = filter.tags.get("#p") {
+                for p_tag in filter_p_tags {
+                    p_tags.insert(p_tag.as_str());
+                }
+            }
+        }
+        for author in authors {
+            Self::adjust_count(&mut self.authors, author, add);
+        }
+        for p_tag in p_tags {
+            Self::adjust_count(&mut self.p_tags, p_tag, add);
+        }
+    }
+
+    fn adjust_count(map: &mut HashMap<String, usize>, key: &str, add: bool) {
+        if add {
+            if let Some(count) = map.get_mut(key) {
+                *count += 1;
+            } else {
+                map.insert(key.to_owned(), 1);
+            }
+        } else if let Some(count) = map.get_mut(key) {
+            if *count <= 1 {
+                map.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
 
 pub struct DbHandler {
     pub env: Env,
@@ -33,6 +106,7 @@ pub struct DbHandler {
     push_target_rate_limits: Database<Str, SerdeBincode<PushTargetRateLimitState>>,
     external_social_graph: Option<ExternalSocialGraph>,
     social_graph_root_pubkey: String,
+    watch_index: RwLock<SubscriptionWatchIndex>,
 }
 
 const PUSH_TARGET_INDEX_VERSION_KEY: &str = "push_target_indices_version";
@@ -167,10 +241,130 @@ impl DbHandler {
             push_target_rate_limits,
             external_social_graph,
             social_graph_root_pubkey: root_hex,
+            watch_index: RwLock::new(SubscriptionWatchIndex::default()),
         };
 
         handler.ensure_push_target_indices()?;
+        handler.rebuild_watch_index()?;
         Ok(handler)
+    }
+
+    fn rebuild_watch_index(&self) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        let rtxn = self.env.read_txn()?;
+        let mut index = SubscriptionWatchIndex::default();
+        for entry in self.subscriptions_by_pubkey_and_id.iter(&rtxn)? {
+            let (key, _) = entry?;
+            if let Some((owner_pubkey, id)) = key.split_once(':') {
+                if let Some(bytes) = self.subscriptions.get(&rtxn, id)? {
+                    match Subscription::deserialize(bytes) {
+                        Ok(subscription) => index.add_subscription(owner_pubkey, &subscription),
+                        Err(error) => warn!(
+                            "Skipping corrupt subscription {} while building watch index: {}",
+                            id, error
+                        ),
+                    }
+                }
+            }
+        }
+        drop(rtxn);
+        *self
+            .watch_index
+            .write()
+            .map_err(|_| "watch index lock poisoned")? = index;
+        Ok(())
+    }
+
+    pub fn uses_external_social_graph(&self) -> bool {
+        self.external_social_graph.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_external_social_graph_for_test(&mut self, graph: ExternalSocialGraph) {
+        self.external_social_graph = Some(graph);
+    }
+
+    pub fn has_subscriber(&self, pubkey: &str) -> bool {
+        self.watch_index
+            .read()
+            .map(|index| index.subscribers.contains_key(pubkey))
+            .unwrap_or(true)
+    }
+
+    pub fn is_watched_pubkey(&self, pubkey: &str) -> bool {
+        self.watch_index
+            .read()
+            .map(|index| {
+                index.subscribers.contains_key(pubkey)
+                    || index.authors.contains_key(pubkey)
+                    || index.p_tags.contains_key(pubkey)
+            })
+            .unwrap_or(true)
+    }
+
+    pub fn has_watched_author(&self, author: &str) -> bool {
+        self.watch_index
+            .read()
+            .map(|index| index.authors.contains_key(author))
+            .unwrap_or(true)
+    }
+
+    pub fn has_watched_p_tag(&self, p_tag: &str) -> bool {
+        self.watch_index
+            .read()
+            .map(|index| index.p_tags.contains_key(p_tag))
+            .unwrap_or(true)
+    }
+
+    /// Look up subscriptions matching the event's author and `#p` tags using
+    /// the in-memory watch index to skip LMDB on non-matching firehose events,
+    /// and a single shared read transaction when at least one key matches.
+    pub fn get_candidate_subscriptions(
+        &self,
+        author: &str,
+        p_tags: &[&str],
+    ) -> Result<(Vec<(String, Subscription)>, Vec<(String, Subscription)>), Box<dyn StdError + Send + Sync>>
+    {
+        let (author_watched, matched_p_tags) = {
+            let index = self
+                .watch_index
+                .read()
+                .map_err(|_| "watch index lock poisoned")?;
+            let author_watched = index.authors.contains_key(author);
+            let mut matched = Vec::new();
+            for &p_tag in p_tags {
+                if index.p_tags.contains_key(p_tag) {
+                    matched.push(p_tag);
+                }
+            }
+            (author_watched, matched)
+        };
+
+        if !author_watched && matched_p_tags.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let rtxn = self.env.read_txn()?;
+        let author_subs = if author_watched {
+            self.get_indexed_subscriptions_with_txn(
+                &rtxn,
+                &self.subscriptions_by_author_and_id,
+                author,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        let mut p_tag_subs = Vec::new();
+        for p_tag in matched_p_tags {
+            let subs = self.get_indexed_subscriptions_with_txn(
+                &rtxn,
+                &self.subscriptions_by_p_tag_and_id,
+                p_tag,
+            )?;
+            p_tag_subs.extend(subs);
+        }
+
+        Ok((author_subs, p_tag_subs))
     }
 
     pub fn get_subscriptions_for_pubkey(
@@ -186,12 +380,21 @@ impl DbHandler {
         value: &str,
     ) -> Result<Vec<(String, Subscription)>, Box<dyn StdError + Send + Sync>> {
         let rtxn = self.env.read_txn()?;
+        self.get_indexed_subscriptions_with_txn(&rtxn, index, value)
+    }
+
+    fn get_indexed_subscriptions_with_txn(
+        &self,
+        rtxn: &heed::RoTxn<'_>,
+        index: &Database<Str, Str>,
+        value: &str,
+    ) -> Result<Vec<(String, Subscription)>, Box<dyn StdError + Send + Sync>> {
         let prefix = format!("{value}:");
         let mut subscriptions = Vec::new();
-        for entry in index.prefix_iter(&rtxn, &prefix)? {
+        for entry in index.prefix_iter(rtxn, &prefix)? {
             let (key, _) = entry?;
             let id = &key[prefix.len()..];
-            if let Some(bytes) = self.subscriptions.get(&rtxn, id)? {
+            if let Some(bytes) = self.subscriptions.get(rtxn, id)? {
                 subscriptions.push((id.to_string(), Subscription::deserialize(bytes)?));
             }
         }
@@ -232,7 +435,10 @@ impl DbHandler {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut wtxn = self.env.write_txn()?;
 
+        let mut watch_deltas: Vec<(String, Option<Subscription>, Option<Subscription>)> = Vec::new();
+
         // For existing subscriptions, verify ownership and clean up old indices.
+        let mut replaced_subscription = None;
         if let Some(old_sub_bytes) = self.subscriptions.get(&wtxn, id)? {
             let index_key = format!("{}:{}", pubkey, id);
             if self
@@ -245,6 +451,7 @@ impl DbHandler {
 
             if let Ok(old_sub) = Subscription::deserialize(old_sub_bytes) {
                 self.delete_subscription_indices(&mut wtxn, pubkey, id, &old_sub)?;
+                replaced_subscription = Some(old_sub);
             }
         }
 
@@ -269,6 +476,7 @@ impl DbHandler {
                 &claimed_web_push_endpoints,
                 &claimed_fcm_tokens,
                 &claimed_apns_tokens,
+                &mut watch_deltas,
             )?;
         }
 
@@ -277,9 +485,26 @@ impl DbHandler {
         // Save subscription by ID in main db.
         self.subscriptions.put(&mut wtxn, id, &data)?;
         self.put_subscription_indices(&mut wtxn, pubkey, id, &stored_subscription)?;
+        watch_deltas.push((
+            pubkey.to_string(),
+            replaced_subscription,
+            Some(stored_subscription),
+        ));
 
         debug!("Saving subscription with id: {}", id);
+        let mut watch = self
+            .watch_index
+            .write()
+            .map_err(|_| "watch index lock poisoned")?;
         wtxn.commit()?;
+        for (owner, removed, added) in watch_deltas {
+            if let Some(removed) = removed.as_ref() {
+                watch.remove_subscription(&owner, removed);
+            }
+            if let Some(added) = added.as_ref() {
+                watch.add_subscription(&owner, added);
+            }
+        }
         Ok(())
     }
 
@@ -312,7 +537,14 @@ impl DbHandler {
                 .delete(&mut wtxn, &index_key)?;
         }
 
+        let mut watch = self
+            .watch_index
+            .write()
+            .map_err(|_| "watch index lock poisoned")?;
         wtxn.commit()?;
+        if let Some(subscription) = existing.as_ref() {
+            watch.remove_subscription(pubkey, subscription);
+        }
         Ok(existed)
     }
 
@@ -377,15 +609,23 @@ impl DbHandler {
             return Ok(());
         }
 
+        let deleted = updated.is_empty();
         self.delete_subscription_indices(&mut wtxn, &current.subscriber, id, &current)?;
-        if updated.is_empty() {
+        if deleted {
             self.subscriptions.delete(&mut wtxn, id)?;
         } else {
             self.subscriptions
                 .put(&mut wtxn, id, &updated.serialize()?)?;
             self.put_subscription_indices(&mut wtxn, &updated.subscriber, id, &updated)?;
         }
+        let mut watch = self
+            .watch_index
+            .write()
+            .map_err(|_| "watch index lock poisoned")?;
         wtxn.commit()?;
+        if deleted {
+            watch.remove_subscription(&current.subscriber, &current);
+        }
         Ok(())
     }
 
@@ -555,6 +795,7 @@ impl DbHandler {
         claimed_web_push_endpoints: &HashSet<String>,
         claimed_fcm_tokens: &HashSet<String>,
         claimed_apns_tokens: &HashSet<String>,
+        watch_deltas: &mut Vec<(String, Option<Subscription>, Option<Subscription>)>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut touched_ids = self.subscription_ids_for_push_targets(
             wtxn,
@@ -627,6 +868,7 @@ impl DbHandler {
 
             if other_sub.is_empty() {
                 self.subscriptions.delete(wtxn, &other_id)?;
+                watch_deltas.push((original_sub.subscriber.clone(), Some(original_sub), None));
                 debug!(
                     "Deleted empty subscription {} after push target moved to {}",
                     other_id, current_id
@@ -635,6 +877,11 @@ impl DbHandler {
                 let data = other_sub.serialize()?;
                 self.subscriptions.put(wtxn, &other_id, &data)?;
                 self.put_subscription_indices(wtxn, &other_sub.subscriber, &other_id, &other_sub)?;
+                watch_deltas.push((
+                    original_sub.subscriber.clone(),
+                    Some(original_sub),
+                    Some(other_sub),
+                ));
                 debug!(
                     "Removed moved push target from subscription {} while saving {}",
                     other_id, current_id
@@ -795,15 +1042,23 @@ impl DbHandler {
         &self,
         p_value: &str,
     ) -> Result<Vec<(String, Subscription)>, Box<dyn std::error::Error + Send + Sync>> {
+        if !self.has_watched_p_tag(p_value) {
+            return Ok(Vec::new());
+        }
         self.get_indexed_subscriptions(&self.subscriptions_by_p_tag_and_id, p_value)
     }
 
     pub fn get_stats(&self) -> Result<DbStats, Box<dyn std::error::Error + Send + Sync>> {
         let rtxn = self.env.read_txn()?;
+        let social_graph = if let Some(external) = &self.external_social_graph {
+            external.follow_list_count()? as u64
+        } else {
+            self.social_graph.size_with_txn(&rtxn)? as u64
+        };
 
         let stats = DbStats {
             subscriptions: self.subscriptions.stat(&rtxn)?.entries as u64,
-            social_graph: self.social_graph.size_with_txn(&rtxn)? as u64,
+            social_graph,
             profiles: self.profiles.names.stat(&rtxn)?.entries as u64,
         };
 
@@ -815,6 +1070,9 @@ impl DbHandler {
         &self,
         author: &str,
     ) -> Result<Vec<(String, Subscription)>, Box<dyn std::error::Error + Send + Sync>> {
+        if !self.has_watched_author(author) {
+            return Ok(Vec::new());
+        }
         self.get_indexed_subscriptions(&self.subscriptions_by_author_and_id, author)
     }
 
@@ -1003,11 +1261,23 @@ impl DbHandler {
     pub fn refresh_social_graph(
         &self,
         source: &str,
-    ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    ) -> Result<bool, Box<dyn StdError + Send + Sync>> {
         if let Some(graph) = &self.external_social_graph {
-            graph.refresh(source, &self.social_graph_root_pubkey)?;
+            return graph.refresh(source, &self.social_graph_root_pubkey);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    pub async fn refresh_social_graph_async(
+        &self,
+        source: &str,
+    ) -> Result<bool, Box<dyn StdError + Send + Sync>> {
+        if let Some(graph) = &self.external_social_graph {
+            return graph
+                .refresh_async(source, &self.social_graph_root_pubkey)
+                .await;
+        }
+        Ok(false)
     }
 
     pub fn is_notification_author_visible(
@@ -1688,6 +1958,91 @@ mod tests {
 
         drop(db);
         fs::remove_dir_all(db_path).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn watch_index_tracks_saves_updates_evictions_deletes_and_reopen(
+    ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        let path = std::env::temp_dir().join(format!("watch-index-{}", uuid::Uuid::new_v4()));
+        let settings = test_settings(path.to_string_lossy().into_owned());
+        let db = DbHandler::new(&settings)?;
+
+        let author_a = "11".repeat(32);
+        let author_b = "22".repeat(32);
+        let p_tag_a = "33".repeat(32);
+        let p_tag_b = "44".repeat(32);
+        let alice = "aa".repeat(32);
+        let bob = "bb".repeat(32);
+
+        assert!(!db.has_subscriber(&alice));
+        assert!(!db.has_watched_author(&author_a));
+        assert!(!db.has_watched_p_tag(&p_tag_a));
+
+        let mut tags = BTreeMap::new();
+        tags.insert("#p".into(), vec![p_tag_a.clone()]);
+        let mut sub_alice = Subscription {
+            webhooks: Vec::new(),
+            web_push_subscriptions: Vec::new(),
+            fcm_tokens: vec!["shared-token".into()],
+            apns_tokens: Vec::new(),
+            apns_topic: None,
+            apns_environment: None,
+            background_authors: Vec::new(),
+            social_graph_filter: false,
+            filter: filter(Some(vec![author_a.clone()]), Some(vec![1]), tags),
+            filters: Vec::new(),
+            subscriber: alice.clone(),
+        };
+        db.save_subscription(&alice, "sub-1", &sub_alice)?;
+        assert!(db.has_subscriber(&alice));
+        assert!(db.has_watched_author(&author_a));
+        assert!(db.has_watched_p_tag(&p_tag_a));
+
+        // Updating changes watched keys without leaking stale entries.
+        sub_alice.filter.authors = Some(vec![author_b.clone()]);
+        sub_alice.filter.tags.insert("#p".into(), vec![p_tag_b.clone()]);
+        db.save_subscription(&alice, "sub-1", &sub_alice)?;
+        assert!(!db.has_watched_author(&author_a));
+        assert!(!db.has_watched_p_tag(&p_tag_a));
+        assert!(db.has_watched_author(&author_b));
+        assert!(db.has_watched_p_tag(&p_tag_b));
+
+        // Reopening rebuilds identical watch index state.
+        drop(db);
+        let db = DbHandler::new(&settings)?;
+        assert!(db.has_subscriber(&alice));
+        assert!(db.has_watched_author(&author_b));
+        assert!(db.has_watched_p_tag(&p_tag_b));
+
+        // Account switch evicting alice's only token clears alice's watched keys.
+        let sub_bob = Subscription {
+            webhooks: Vec::new(),
+            web_push_subscriptions: Vec::new(),
+            fcm_tokens: vec!["shared-token".into()],
+            apns_tokens: Vec::new(),
+            apns_topic: None,
+            apns_environment: None,
+            background_authors: Vec::new(),
+            social_graph_filter: false,
+            filter: filter(Some(vec![author_a.clone()]), Some(vec![1]), BTreeMap::new()),
+            filters: Vec::new(),
+            subscriber: bob.clone(),
+        };
+        db.save_subscription(&bob, "sub-2", &sub_bob)?;
+        assert!(!db.has_subscriber(&alice));
+        assert!(!db.has_watched_author(&author_b));
+        assert!(!db.has_watched_p_tag(&p_tag_b));
+        assert!(db.has_subscriber(&bob));
+        assert!(db.has_watched_author(&author_a));
+
+        // Removing bob's only invalid push target clears bob's watched keys.
+        db.remove_invalid_push_targets("sub-2", &sub_bob, &[], &["shared-token".into()], &[])?;
+        assert!(!db.has_subscriber(&bob));
+        assert!(!db.has_watched_author(&author_a));
+
+        drop(db);
+        fs::remove_dir_all(path).ok();
         Ok(())
     }
 }

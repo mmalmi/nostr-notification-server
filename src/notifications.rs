@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde_json;
 use std::collections::HashSet;
 use std::error::Error;
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_REACTION_LENGTH: usize = 20;
 
@@ -292,13 +292,24 @@ fn create_event_details(event: &Event) -> EventDetails {
     details
 }
 
+fn webhook_http_client() -> Result<&'static reqwest::Client, Box<dyn Error + Send + Sync>> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+    let _ = CLIENT.set(client);
+    Ok(CLIENT.get().expect("webhook HTTP client initialized"))
+}
+
 async fn send_webhook(
     webhook_url: &str,
     payload: &NotificationPayload,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let client = reqwest::Client::new();
-
-    client
+    webhook_http_client()?
         .post(webhook_url)
         .json(payload)
         .send()
@@ -312,6 +323,23 @@ pub async fn handle_incoming_event(
     db_handler: Arc<DbHandler>,
     settings: &Settings,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    handle_incoming_event_inner(event, db_handler, settings, false).await
+}
+
+pub async fn handle_verified_incoming_event(
+    event: &Event,
+    db_handler: Arc<DbHandler>,
+    settings: &Settings,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    handle_incoming_event_inner(event, db_handler, settings, true).await
+}
+
+async fn handle_incoming_event_inner(
+    event: &Event,
+    db_handler: Arc<DbHandler>,
+    settings: &Settings,
+    already_verified: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let start = Instant::now();
     let call = CallDispatch::for_event(event);
     call.record(Disposition::Received);
@@ -324,15 +352,28 @@ pub async fn handle_incoming_event(
             return Ok(());
         }
     }
-    let updates_local_state = event.kind == Kind::Metadata
-        || (event.kind == Kind::ContactList && settings.use_social_graph)
-        || event.kind.as_u16() == 10_000;
+
+    let author_hex = event.pubkey.to_hex();
+    let uses_external_graph = db_handler.uses_external_social_graph();
+    let update_profile = event.kind == Kind::Metadata
+        && (!uses_external_graph
+            || db_handler.is_watched_pubkey(&author_hex)
+            || db_handler
+                .is_pubkey_in_social_graph(&author_hex)
+                .unwrap_or(false));
+    let update_local_social_graph =
+        event.kind == Kind::ContactList && settings.use_social_graph && !uses_external_graph;
+    let update_mute_list = event.kind.as_u16() == 10_000
+        && (!uses_external_graph || db_handler.has_subscriber(&author_hex));
+    let updates_local_state = update_profile || update_local_social_graph || update_mute_list;
 
     let notification_jobs =
-        collect_notification_jobs(event, &db_handler, settings).map_err(|error| {
-            call.record(Disposition::MatchFailed);
-            error
-        })?;
+        collect_notification_jobs_for_author(event, &author_hex, &db_handler, settings).map_err(
+            |error| {
+                call.record(Disposition::MatchFailed);
+                error
+            },
+        )?;
     call.record(Disposition::Matched {
         matches: notification_jobs.len(),
     });
@@ -341,19 +382,21 @@ pub async fn handle_incoming_event(
         return Ok(());
     }
 
-    if let Err(e) = event.verify() {
-        call.record(Disposition::SignatureRejected);
-        if !call.is_call() {
-            debug!("Event signature verification failed: {:?}", e);
+    if !already_verified {
+        if let Err(e) = event.verify() {
+            call.record(Disposition::SignatureRejected);
+            if !call.is_call() {
+                debug!("Event signature verification failed: {:?}", e);
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
-    if event.kind == Kind::Metadata {
+    if update_profile {
         db_handler.profiles.handle_event(event)?;
-    } else if event.kind == Kind::ContactList && settings.use_social_graph {
+    } else if update_local_social_graph {
         db_handler.social_graph.handle_event(event)?;
-    } else if event.kind.as_u16() == 10_000 {
+    } else if update_mute_list {
         db_handler.handle_mute_list_event(event)?;
     }
 
@@ -424,155 +467,78 @@ struct NotificationJob {
     subscription: Subscription,
 }
 
+#[cfg(test)]
 fn collect_notification_jobs(
     event: &Event,
     db_handler: &Arc<DbHandler>,
     settings: &Settings,
 ) -> Result<Vec<NotificationJob>, Box<dyn Error + Send + Sync>> {
+    let author_hex = event.pubkey.to_hex();
+    collect_notification_jobs_for_author(event, &author_hex, db_handler, settings)
+}
+
+fn collect_notification_jobs_for_author(
+    event: &Event,
+    author: &str,
+    db_handler: &Arc<DbHandler>,
+    settings: &Settings,
+) -> Result<Vec<NotificationJob>, Box<dyn Error + Send + Sync>> {
+    let p_tag_values = unique_p_tag_values(event, settings.max_p_tags);
+    let p_tags_slice: &[&str] = match &p_tag_values {
+        Some(values) => values.as_slice(),
+        None => {
+            if event.kind.as_u16() != 21_111 {
+                debug!(
+                    "Skipping p-tag notifications for event {} with >{} unique p tags",
+                    event.id, settings.max_p_tags
+                );
+            }
+            &[]
+        }
+    };
+
+    let (author_subscriptions, p_tag_subscriptions) =
+        db_handler.get_candidate_subscriptions(author, p_tags_slice)?;
+
+    if author_subscriptions.is_empty() && p_tag_subscriptions.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let mut jobs = Vec::new();
     let mut seen_subscription_ids = HashSet::new();
 
-    collect_author_notification_jobs(event, db_handler, &mut seen_subscription_ids, &mut jobs)?;
-
-    let p_tag_values = unique_p_tag_values(event);
-
-    if settings.max_p_tags > 0 && p_tag_values.len() > settings.max_p_tags {
-        if event.kind.as_u16() != 21_111 {
-            debug!(
-                "Skipping p-tag notifications for event {} with {} p tags (max: {})",
-                event.id,
-                p_tag_values.len(),
-                settings.max_p_tags
+    if !author_subscriptions.is_empty() {
+        let should_log_info = event.kind == Kind::from(30078)
+            && event
+                .tags
+                .iter()
+                .any(|tag| tag.as_slice().first().is_some_and(|v| *v == "header"));
+        if should_log_info {
+            info!(
+                "Found {} subscriptions for author: {}",
+                author_subscriptions.len(),
+                author
             );
         }
-    } else {
-        for p_value in p_tag_values {
-            let tag_start = Instant::now();
-            collect_p_tag_notification_jobs(
-                &p_value,
-                event,
-                db_handler,
-                &mut seen_subscription_ids,
-                &mut jobs,
-            )?;
-            debug!("Tag processing took: {:?}", tag_start.elapsed());
-        }
-    }
-
-    Ok(jobs)
-}
-
-fn unique_p_tag_values(event: &Event) -> Vec<String> {
-    let mut seen_p_tags = HashSet::new();
-    event
-        .tags
-        .iter()
-        .filter_map(extract_p_tag_value)
-        .filter_map(|p_value| {
-            if seen_p_tags.insert(p_value) {
-                Some(p_value.clone())
-            } else {
-                if event.kind.as_u16() != 21_111 {
-                    debug!(
-                        "Skipping duplicate p_tag {} for event {}",
-                        p_value, event.id
-                    );
-                }
-                None
+        for (subscription_id, subscription) in author_subscriptions {
+            if should_log_info {
+                info!("Processing subscription for {}", subscription.subscriber);
             }
-        })
-        .collect()
-}
-
-fn collect_author_notification_jobs(
-    event: &Event,
-    db_handler: &Arc<DbHandler>,
-    seen_subscription_ids: &mut HashSet<String>,
-    jobs: &mut Vec<NotificationJob>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let author = event.pubkey.to_hex();
-    let has_header = event
-        .tags
-        .iter()
-        .any(|tag| tag.as_slice().first().is_some_and(|v| *v == "header"));
-    let should_log_info = event.kind == Kind::from(30078) && has_header;
-
-    if should_log_info {
-        info!("Processing author: {} for event: {}", author, event.id);
-    }
-
-    let subscriptions = db_handler.get_subscriptions_by_author(&author)?;
-    if subscriptions.is_empty() {
-        if should_log_info {
-            info!("No subscriptions found for author: {}", author);
-        }
-        return Ok(());
-    }
-
-    if should_log_info {
-        info!(
-            "Found {} subscriptions for author: {}",
-            subscriptions.len(),
-            author
-        );
-    }
-
-    for (subscription_id, subscription) in subscriptions {
-        if should_log_info {
-            info!("Processing subscription for {}", subscription.subscriber);
-        }
-        if subscription.matches_event(event)
-            && subscription_allows_event(&subscription, event, db_handler)?
-        {
-            push_notification_job(
-                subscription_id,
-                subscription,
-                seen_subscription_ids,
-                jobs,
-                event,
-            );
+            if subscription.matches_event(event)
+                && subscription_allows_event(&subscription, event, db_handler)?
+            {
+                push_notification_job(
+                    subscription_id,
+                    subscription,
+                    &mut seen_subscription_ids,
+                    &mut jobs,
+                    event,
+                );
+            }
         }
     }
-    Ok(())
-}
 
-fn extract_p_tag_value(tag: &nostr_sdk::nostr::Tag) -> Option<&String> {
-    let values = tag.as_slice();
-    if values.first().map(|v| *v == "p").unwrap_or(false) {
-        values.get(1)
-    } else {
-        None
-    }
-}
-
-fn collect_p_tag_notification_jobs(
-    p_value: &String,
-    event: &Event,
-    db_handler: &Arc<DbHandler>,
-    seen_subscription_ids: &mut HashSet<String>,
-    jobs: &mut Vec<NotificationJob>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if event.kind.as_u16() != 21_111 {
-        debug!("Processing p_tag: {} for event: {}", p_value, event.id);
-    }
-
-    let subscriptions = db_handler.get_subscriptions_by_p_tag(p_value)?;
-    if subscriptions.is_empty() {
-        if event.kind.as_u16() != 21_111 {
-            debug!("No subscriptions found for p_tag: {}", p_value);
-        }
-        return Ok(());
-    }
-
-    if event.kind.as_u16() != 21_111 {
-        debug!(
-            "Found {} subscriptions for p_tag: {}",
-            subscriptions.len(),
-            p_value
-        );
-    }
-
-    for (subscription_id, subscription) in subscriptions {
+    for (subscription_id, subscription) in p_tag_subscriptions {
         if event.kind.as_u16() != 21_111 {
             debug!("Processing subscription for {}", subscription.subscriber);
         }
@@ -582,13 +548,53 @@ fn collect_p_tag_notification_jobs(
             push_notification_job(
                 subscription_id,
                 subscription,
-                seen_subscription_ids,
-                jobs,
+                &mut seen_subscription_ids,
+                &mut jobs,
                 event,
             );
         }
     }
-    Ok(())
+
+    Ok(jobs)
+}
+
+/// Returns `None` when `max_p_tags > 0` and the event has more than `max_p_tags`
+/// unique `#p` tag values.
+fn unique_p_tag_values(event: &Event, max_p_tags: usize) -> Option<Vec<&str>> {
+    let mut values: Vec<&str> = Vec::new();
+    let mut seen: Option<HashSet<&str>> = None;
+    for tag in event.tags.iter() {
+        let Some(p_value) = extract_p_tag_value(tag) else {
+            continue;
+        };
+        let is_new = if let Some(seen_set) = seen.as_mut() {
+            seen_set.insert(p_value)
+        } else if values.len() < 8 {
+            !values.contains(&p_value)
+        } else {
+            let mut set: HashSet<&str> = values.iter().copied().collect();
+            let inserted = set.insert(p_value);
+            seen = Some(set);
+            inserted
+        };
+        if !is_new {
+            continue;
+        }
+        values.push(p_value);
+        if max_p_tags > 0 && values.len() > max_p_tags {
+            return None;
+        }
+    }
+    Some(values)
+}
+
+fn extract_p_tag_value(tag: &nostr_sdk::nostr::Tag) -> Option<&str> {
+    let values = tag.as_slice();
+    if values.first().map(|v| *v == "p").unwrap_or(false) {
+        values.get(1).map(|v| v.as_str())
+    } else {
+        None
+    }
 }
 
 fn push_notification_job(
@@ -1545,6 +1551,98 @@ mod tests {
 
         assert!(collect_notification_jobs(&event, &db_handler, &settings)?.is_empty());
 
+        std::fs::remove_dir_all(db_path).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_social_graph_skips_dead_local_writes_and_keeps_subscriber_mutes(
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let db_path =
+            std::env::temp_dir().join(format!("external-writes-{}", uuid::Uuid::new_v4()));
+        let root_keys = Keys::generate();
+        let in_graph_keys = Keys::generate();
+        let outsider_keys = Keys::generate();
+        let subscriber_keys = Keys::generate();
+        let muted_keys = Keys::generate();
+
+        let root = root_keys.public_key().to_hex();
+        let in_graph = in_graph_keys.public_key().to_hex();
+        let outsider = outsider_keys.public_key().to_hex();
+        let subscriber = subscriber_keys.public_key().to_hex();
+        let muted = muted_keys.public_key().to_hex();
+
+        let mut settings = test_settings(db_path.to_string_lossy().into_owned());
+        settings.use_social_graph = true;
+        settings.social_graph_root_pubkey = root.clone();
+
+        // Write a tiny v2 binary snapshot containing only root -> in_graph.
+        let mut binary = vec![2, 2];
+        for key in [&root, &in_graph] {
+            for idx in (0..key.len()).step_by(2) {
+                binary.push(u8::from_str_radix(&key[idx..idx + 2], 16)?);
+            }
+            binary.push(if key == &root { 1 } else { 2 });
+        }
+        binary.extend([1, 1, 0, 1, 2, 0]);
+
+        let mut db = DbHandler::new(&settings)?;
+        db.set_external_social_graph_for_test(
+            crate::external_social_graph::ExternalSocialGraph::from_social_graph_binary(
+                &root, &binary,
+            )?,
+        );
+        let db = Arc::new(db);
+
+        // Save a subscription for subscriber so subscriber is watched.
+        let sub = Subscription {
+            webhooks: vec!["https://example.invalid/hook".into()],
+            web_push_subscriptions: Vec::new(),
+            fcm_tokens: Vec::new(),
+            apns_tokens: Vec::new(),
+            apns_topic: None,
+            apns_environment: None,
+            background_authors: Vec::new(),
+            social_graph_filter: false,
+            filter: filter(Some(vec![muted.clone()]), Some(vec![1060]), BTreeMap::new()),
+            filters: Vec::new(),
+            subscriber: subscriber.clone(),
+        };
+        db.save_subscription(&subscriber, "sub-1", &sub)?;
+
+        // 1. ContactList must NOT write to local social_graph when external graph is active.
+        let contact_event = EventBuilder::new(Kind::ContactList, "")
+            .tags([Tag::public_key(outsider_keys.public_key())])
+            .sign_with_keys(&root_keys)?;
+        handle_incoming_event(&contact_event, db.clone(), &settings).await?;
+        assert!(
+            !db.social_graph.is_following(&root, &outsider)?,
+            "local social_graph must not be written when external social graph is active"
+        );
+
+        // 2. Metadata for out-of-graph unwatched user is skipped; in-graph user is persisted.
+        let outsider_meta = EventBuilder::new(Kind::Metadata, r#"{"name":"SpamBot"}"#)
+            .sign_with_keys(&outsider_keys)?;
+        let in_graph_meta = EventBuilder::new(Kind::Metadata, r#"{"name":"Alice"}"#)
+            .sign_with_keys(&in_graph_keys)?;
+        handle_incoming_event(&outsider_meta, db.clone(), &settings).await?;
+        handle_incoming_event(&in_graph_meta, db.clone(), &settings).await?;
+        assert_eq!(db.profiles.get_name(&outsider)?, None);
+        assert_eq!(db.profiles.get_name(&in_graph)?.as_deref(), Some("Alice"));
+
+        // 3. Mute list for non-subscriber is skipped; mute list for active subscriber is persisted.
+        let outsider_mute = EventBuilder::new(Kind::from(10_000), "")
+            .tags([Tag::public_key(muted_keys.public_key())])
+            .sign_with_keys(&outsider_keys)?;
+        let subscriber_mute = EventBuilder::new(Kind::from(10_000), "")
+            .tags([Tag::public_key(muted_keys.public_key())])
+            .sign_with_keys(&subscriber_keys)?;
+        handle_incoming_event(&outsider_mute, db.clone(), &settings).await?;
+        handle_incoming_event(&subscriber_mute, db.clone(), &settings).await?;
+        assert!(!db.recipient_has_muted_author(&outsider, &muted)?);
+        assert!(db.recipient_has_muted_author(&subscriber, &muted)?);
+
+        drop(db);
         std::fs::remove_dir_all(db_path).ok();
         Ok(())
     }

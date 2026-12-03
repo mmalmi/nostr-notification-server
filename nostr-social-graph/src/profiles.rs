@@ -66,38 +66,61 @@ impl ProfileHandler {
         // Add debug logging for the content
         debug!("Processing profile event for {}: {}", pubkey, event.content);
 
-        let mut wtxn = self.env.write_txn()?;
-        
-        // Get existing timestamp if any
-        let should_update = if let Some(profile_timestamp) = self.timestamps.get(&wtxn, &pubkey)? {
-            timestamp > profile_timestamp
-        } else {
-            // No existing profile, so we should update
-            true
-        };
-
-        if should_update {
-            self.timestamps.put(&mut wtxn, &pubkey, &timestamp)?;
-
-            if let Ok(profile_json) = serde_json::from_str::<serde_json::Value>(&event.content) {
-                if let Some(name) = profile_json.get("display_name").and_then(|n| n.as_str()) {
-                    self.names.put(&mut wtxn, &pubkey, name)?;
-                } else if let Some(name) = profile_json.get("name").and_then(|n| n.as_str()) {
-                    self.names.put(&mut wtxn, &pubkey, name)?;
-                } else if let Some(name) = profile_json.get("username").and_then(|n| n.as_str()) {
-                    self.names.put(&mut wtxn, &pubkey, name)?;
-                }
-                
-                if let Some(picture) = profile_json.get("picture").and_then(|p| p.as_str()) {
-                    if Self::is_valid_image_url(picture) {
-                        self.pictures.put(&mut wtxn, &pubkey, picture)?;
-                    }
+        // Fast read-only check avoids taking LMDB's exclusive write lock on
+        // replayed or older metadata events.
+        {
+            let rtxn = self.env.read_txn()?;
+            if let Some(profile_timestamp) = self.timestamps.get(&rtxn, &pubkey)? {
+                if timestamp <= profile_timestamp {
+                    return Ok(());
                 }
             }
-            
-            wtxn.commit()?;
         }
-        
+
+        // Parse and validate JSON before acquiring the write transaction.
+        let (parsed_name, parsed_picture) =
+            if let Ok(profile_json) = serde_json::from_str::<serde_json::Value>(&event.content) {
+                let name = profile_json
+                    .get("display_name")
+                    .and_then(|n| n.as_str())
+                    .or_else(|| profile_json.get("name").and_then(|n| n.as_str()))
+                    .or_else(|| profile_json.get("username").and_then(|n| n.as_str()))
+                    .map(str::to_owned);
+                let picture = profile_json
+                    .get("picture")
+                    .and_then(|p| p.as_str())
+                    .filter(|p| Self::is_valid_image_url(p))
+                    .map(str::to_owned);
+                (name, picture)
+            } else {
+                (None, None)
+            };
+
+        let mut wtxn = self.env.write_txn()?;
+
+        // Re-check timestamp under the write lock in case a concurrent writer won.
+        if let Some(profile_timestamp) = self.timestamps.get(&wtxn, &pubkey)? {
+            if timestamp <= profile_timestamp {
+                return Ok(());
+            }
+        }
+
+        self.timestamps.put(&mut wtxn, &pubkey, &timestamp)?;
+
+        if let Some(name) = parsed_name.as_deref() {
+            if self.names.get(&wtxn, &pubkey)? != Some(name) {
+                self.names.put(&mut wtxn, &pubkey, name)?;
+            }
+        }
+
+        if let Some(picture) = parsed_picture.as_deref() {
+            if self.pictures.get(&wtxn, &pubkey)? != Some(picture) {
+                self.pictures.put(&mut wtxn, &pubkey, picture)?;
+            }
+        }
+
+        wtxn.commit()?;
+
         Ok(())
     }
 
@@ -155,5 +178,85 @@ impl ProfileHandler {
 
         wtxn.commit()?;
         Ok(imported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_sdk::nostr::{EventBuilder, Keys, Timestamp};
+
+    #[test]
+    fn handle_event_ignores_older_and_updates_newer_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "profile-handler-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = unsafe {
+            heed::EnvOpenOptions::new()
+                .map_size(16 * 1024 * 1024)
+                .max_dbs(8)
+                .open(&dir)
+                .unwrap()
+        };
+        let handler = ProfileHandler::new(env).unwrap();
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_hex();
+
+        let newer = EventBuilder::new(
+            Kind::Metadata,
+            r#"{"display_name":"Alice","picture":"https://example.com/a.png"}"#,
+        )
+        .custom_created_at(Timestamp::from(200))
+        .sign_with_keys(&keys)
+        .unwrap();
+        handler.handle_event(&newer).unwrap();
+        assert_eq!(handler.get_name(&pubkey).unwrap().as_deref(), Some("Alice"));
+        assert_eq!(
+            handler.get_picture(&pubkey).unwrap().as_deref(),
+            Some("https://example.com/a.png")
+        );
+
+        // Older and equal timestamps must not overwrite existing metadata.
+        for ts in [100, 200] {
+            let stale = EventBuilder::new(
+                Kind::Metadata,
+                r#"{"display_name":"Old","picture":"https://example.com/old.png"}"#,
+            )
+            .custom_created_at(Timestamp::from(ts))
+            .sign_with_keys(&keys)
+            .unwrap();
+            handler.handle_event(&stale).unwrap();
+            assert_eq!(handler.get_name(&pubkey).unwrap().as_deref(), Some("Alice"));
+            assert_eq!(
+                handler.get_picture(&pubkey).unwrap().as_deref(),
+                Some("https://example.com/a.png")
+            );
+        }
+
+        // Newer timestamp updates changed fields cleanly.
+        let latest = EventBuilder::new(
+            Kind::Metadata,
+            r#"{"display_name":"Alice Updated","picture":"https://example.com/a.png"}"#,
+        )
+        .custom_created_at(Timestamp::from(300))
+        .sign_with_keys(&keys)
+        .unwrap();
+        handler.handle_event(&latest).unwrap();
+        assert_eq!(
+            handler.get_name(&pubkey).unwrap().as_deref(),
+            Some("Alice Updated")
+        );
+        assert_eq!(
+            handler.get_picture(&pubkey).unwrap().as_deref(),
+            Some("https://example.com/a.png")
+        );
+
+        drop(handler);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

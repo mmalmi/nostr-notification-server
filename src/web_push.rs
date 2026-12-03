@@ -4,10 +4,21 @@ use crate::notifications::{EventPayload, NotificationPayload};
 use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
+use std::sync::OnceLock;
 use web_push::{
     ContentEncoding, IsahcWebPushClient, SubscriptionInfo, VapidSignatureBuilder, WebPushClient,
     WebPushError, WebPushMessageBuilder,
 };
+
+fn shared_web_push_client() -> Result<&'static IsahcWebPushClient, Box<dyn Error + Send + Sync>> {
+    static CLIENT: OnceLock<IsahcWebPushClient> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = IsahcWebPushClient::new()?;
+    let _ = CLIENT.set(client);
+    Ok(CLIENT.get().expect("web push client initialized"))
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct WebPushSubscription {
@@ -92,7 +103,7 @@ pub async fn send_web_push(
             subscription.endpoint
         );
     }
-    let client = IsahcWebPushClient::new()?;
+    let client = shared_web_push_client()?;
     let result = client.send(message).await;
 
     match result {

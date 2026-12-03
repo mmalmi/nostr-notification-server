@@ -12,11 +12,11 @@ use tokio::time::{timeout, MissedTickBehavior};
 use crate::call_dispatch::{CallDispatch, Disposition};
 use crate::config::Settings;
 use crate::db::DbHandler;
-use crate::notifications::handle_incoming_event;
+use crate::notifications::handle_verified_incoming_event;
 
-const NOTIFICATION_CHANNEL_SIZE: usize = 262_144;
+const NOTIFICATION_CHANNEL_SIZE: usize = 16_384;
 const SHUTDOWN_CHECK_SECONDS: u64 = 1;
-const LAST_EVENT_TIME_SAVE_INTERVAL_SECONDS: u64 = 5;
+const LAST_EVENT_TIME_SAVE_INTERVAL_SECONDS: u64 = 30;
 
 pub async fn run_nostr_client(
     db_handler: Arc<DbHandler>,
@@ -224,7 +224,7 @@ async fn handle_event(
         debug!("Received event: {:?}", event);
     }
 
-    if let Err(e) = handle_incoming_event(&event, db_handler, settings.as_ref()).await {
+    if let Err(e) = handle_verified_incoming_event(&event, db_handler, settings.as_ref()).await {
         if call.is_call() {
             call.record(Disposition::DeliveryFailed);
         } else {

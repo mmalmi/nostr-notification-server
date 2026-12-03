@@ -28,6 +28,7 @@ COPY --from=builder /usr/src/app/target/release/nostr-notification-server .
 # Set environment variables
 ENV NNS_DB_PATH=/app/db
 ENV RUST_LOG=info
+ENV MALLOC_ARENA_MAX=4
 
 # Expose HTTP port
 EXPOSE 3030

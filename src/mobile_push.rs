@@ -1,19 +1,28 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use log::{debug, info, warn};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::call_dispatch::{CallDispatch, Disposition};
 use crate::config::{ApnsCredential, Settings};
 use crate::notifications::{EventDetails, EventPayload, NotificationPayload};
+
+const FCM_TOKEN_DEFAULT_TTL_SECS: u64 = 3600;
+const FCM_TOKEN_REFRESH_MARGIN_SECS: u64 = 300;
+const FCM_TOKEN_MAX_CACHE_SECS: u64 = 3000;
+const APNS_JWT_CACHE_TTL_SECS: u64 = 2700;
+const APNS_CLIENT_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Deserialize)]
 struct FcmServiceAccount {
@@ -26,6 +35,58 @@ struct FcmServiceAccount {
 #[derive(Debug, Deserialize)]
 struct FcmTokenResponse {
     access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+struct CachedFcmToken {
+    access_token: String,
+    expires_at: u64,
+}
+
+struct CachedApnsJwt {
+    jwt: String,
+    issued_at: u64,
+}
+
+struct CachedApnsClient {
+    client: reqwest::Client,
+    created_at: Instant,
+}
+
+fn shared_fcm_client() -> Result<&'static reqwest::Client, Box<dyn Error + Send + Sync>> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let _ = CLIENT.set(client);
+    Ok(CLIENT.get().expect("FCM HTTP client initialized"))
+}
+
+fn fcm_token_cache() -> &'static AsyncMutex<HashMap<(String, String), CachedFcmToken>> {
+    static CACHE: OnceLock<AsyncMutex<HashMap<(String, String), CachedFcmToken>>> = OnceLock::new();
+    CACHE.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+fn apns_jwt_cache() -> &'static StdMutex<HashMap<(String, String, [u8; 32]), CachedApnsJwt>> {
+    static CACHE: OnceLock<StdMutex<HashMap<(String, String, [u8; 32]), CachedApnsJwt>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn apns_client_cache() -> &'static AsyncMutex<HashMap<(String, bool), CachedApnsClient>> {
+    static CACHE: OnceLock<AsyncMutex<HashMap<(String, bool), CachedApnsClient>>> = OnceLock::new();
+    CACHE.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+fn secret_file_cache() -> &'static StdMutex<HashMap<String, (Option<SystemTime>, String)>> {
+    static CACHE: OnceLock<StdMutex<HashMap<String, (Option<SystemTime>, String)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Serialize)]
@@ -62,10 +123,13 @@ pub async fn send_fcm_push(
         }
     };
 
-    let access_token = fetch_fcm_access_token(&account).await.map_err(|error| {
-        call.record(Disposition::FcmAuthFailed);
-        error
-    })?;
+    let (access_token, from_cache) =
+        get_fcm_access_token(&account, false)
+            .await
+            .map_err(|error| {
+                call.record(Disposition::FcmAuthFailed);
+                error
+            })?;
     let base_url = settings.fcm_api_base_url.trim_end_matches('/');
     let endpoint = format!(
         "{}/v1/projects/{}/messages:send",
@@ -76,9 +140,23 @@ pub async fn send_fcm_push(
         error
     })?;
     let request_body = build_fcm_request_body(token, payload, background, event_json);
-    post_fcm_request(&endpoint, &access_token, &request_body, token, &call).await
+    let (should_remove, status) =
+        post_fcm_request_inner(&endpoint, &access_token, &request_body, token, &call).await?;
+    if status == StatusCode::UNAUTHORIZED && from_cache {
+        let (fresh_token, _) = get_fcm_access_token(&account, true)
+            .await
+            .map_err(|error| {
+                call.record(Disposition::FcmAuthFailed);
+                error
+            })?;
+        let (retry_remove, _) =
+            post_fcm_request_inner(&endpoint, &fresh_token, &request_body, token, &call).await?;
+        return Ok(retry_remove);
+    }
+    Ok(should_remove)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn post_fcm_request(
     endpoint: &str,
     access_token: &str,
@@ -86,19 +164,32 @@ async fn post_fcm_request(
     token: &str,
     call: &CallDispatch,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let (should_remove, _) =
+        post_fcm_request_inner(endpoint, access_token, request_body, token, call).await?;
+    Ok(should_remove)
+}
+
+async fn post_fcm_request_inner(
+    endpoint: &str,
+    access_token: &str,
+    request_body: &serde_json::Value,
+    token: &str,
+    call: &CallDispatch,
+) -> Result<(bool, StatusCode), Box<dyn Error + Send + Sync>> {
     if !call.is_call() {
         debug!("Sending FCM push for token {}", abbreviate_token(token));
     }
-    let response = reqwest::Client::new()
+    let mut request = shared_fcm_client()?
         .post(endpoint)
         .bearer_auth(access_token)
-        .json(request_body)
-        .send()
-        .await
-        .map_err(|error| {
-            call.record(Disposition::FcmTransportFailed);
-            error
-        })?;
+        .json(request_body);
+    if endpoint.starts_with("http://") {
+        request = request.header(reqwest::header::CONNECTION, "close");
+    }
+    let response = request.send().await.map_err(|error| {
+        call.record(Disposition::FcmTransportFailed);
+        error
+    })?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
 
@@ -106,7 +197,7 @@ async fn post_fcm_request(
         call.record(Disposition::FcmAccepted {
             status: status.as_u16(),
         });
-        return Ok(false);
+        return Ok((false, status));
     }
     let should_remove = should_remove_fcm_token(status, &body);
     call.record(Disposition::FcmRejected {
@@ -120,7 +211,7 @@ async fn post_fcm_request(
             body
         );
     }
-    Ok(should_remove)
+    Ok((should_remove, status))
 }
 
 fn build_fcm_request_body(
@@ -198,17 +289,7 @@ pub async fn send_apns_push(
         None => return Ok(false),
     };
 
-    let now = unix_now()?;
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(key_id.to_string());
-    let jwt = encode(
-        &header,
-        &ApnsClaims {
-            iss: team_id,
-            iat: now,
-        },
-        &EncodingKey::from_ec_pem(auth_key_pem.as_bytes())?,
-    )?;
+    let jwt = get_or_sign_apns_jwt(team_id, key_id, &auth_key_pem)?;
 
     let request_body = build_apns_request_body(
         payload,
@@ -229,7 +310,7 @@ pub async fn send_apns_push(
         .host_str()
         .ok_or("APNS base URL is missing a host")?
         .to_string();
-    let client = build_apns_client(&host, parsed_base_url.scheme() == "https")?;
+    let client = get_apns_client(&host, parsed_base_url.scheme() == "https").await?;
 
     if !call.is_call() {
         debug!(
@@ -367,27 +448,101 @@ fn compact_event_details(details: &EventDetails) -> serde_json::Value {
     serde_json::Value::Object(event)
 }
 
-fn build_apns_client(
+fn get_or_sign_apns_jwt(
+    team_id: &str,
+    key_id: &str,
+    auth_key_pem: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let now = unix_now()?;
+    let mut key_digest = [0u8; 32];
+    key_digest.copy_from_slice(&Sha256::digest(auth_key_pem.as_bytes()));
+    let cache_key = (team_id.to_string(), key_id.to_string(), key_digest);
+
+    if let Ok(cache) = apns_jwt_cache().lock() {
+        if let Some(entry) = cache.get(&cache_key) {
+            if now.saturating_sub(entry.issued_at) < APNS_JWT_CACHE_TTL_SECS {
+                return Ok(entry.jwt.clone());
+            }
+        }
+    }
+
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(key_id.to_string());
+    let jwt = encode(
+        &header,
+        &ApnsClaims {
+            iss: team_id,
+            iat: now,
+        },
+        &EncodingKey::from_ec_pem(auth_key_pem.as_bytes())?,
+    )?;
+
+    if let Ok(mut cache) = apns_jwt_cache().lock() {
+        cache.insert(
+            cache_key,
+            CachedApnsJwt {
+                jwt: jwt.clone(),
+                issued_at: now,
+            },
+        );
+    }
+    Ok(jwt)
+}
+
+async fn get_apns_client(
     host: &str,
     require_http2: bool,
 ) -> Result<reqwest::Client, Box<dyn Error + Send + Sync>> {
-    let socket_addrs = resolve_ipv4_socket_addrs(host, 443)?;
-    let mut builder = reqwest::Client::builder();
-    if !socket_addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
-        builder = builder.resolve_to_addrs(host, &socket_addrs);
+    let key = (host.to_string(), require_http2);
+    {
+        let cache = apns_client_cache().lock().await;
+        if let Some(entry) = cache.get(&key) {
+            if entry.created_at.elapsed() < APNS_CLIENT_CACHE_TTL {
+                return Ok(entry.client.clone());
+            }
+        }
+    }
+
+    let client = build_apns_client(host, require_http2).await?;
+    let mut cache = apns_client_cache().lock().await;
+    cache.insert(
+        key,
+        CachedApnsClient {
+            client: client.clone(),
+            created_at: Instant::now(),
+        },
+    );
+    Ok(client)
+}
+
+async fn build_apns_client(
+    host: &str,
+    require_http2: bool,
+) -> Result<reqwest::Client, Box<dyn Error + Send + Sync>> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20));
+    if host.parse::<std::net::IpAddr>().is_err() {
+        let socket_addrs = resolve_ipv4_socket_addrs(host, 443).await?;
+        if !socket_addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, &socket_addrs);
+        }
     }
     if require_http2 {
-        builder = builder.http2_prior_knowledge();
+        builder = builder
+            .http2_prior_knowledge()
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_while_idle(true);
     }
     Ok(builder.build()?)
 }
 
-fn resolve_ipv4_socket_addrs(
+async fn resolve_ipv4_socket_addrs(
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, Box<dyn Error + Send + Sync>> {
-    Ok((host, port)
-        .to_socket_addrs()?
+    Ok(tokio::net::lookup_host((host, port))
+        .await?
         .filter(|addr| addr.is_ipv4())
         .collect())
 }
@@ -413,9 +568,39 @@ fn load_fcm_service_account(
     Ok(Some(account))
 }
 
+async fn get_fcm_access_token(
+    account: &FcmServiceAccount,
+    force_refresh: bool,
+) -> Result<(String, bool), Box<dyn Error + Send + Sync>> {
+    let cache_key = (account.client_email.clone(), account.token_uri.clone());
+    let now = unix_now()?;
+    if !force_refresh {
+        let cache = fcm_token_cache().lock().await;
+        if let Some(entry) = cache.get(&cache_key) {
+            if now < entry.expires_at {
+                return Ok((entry.access_token.clone(), true));
+            }
+        }
+    }
+
+    let (token, ttl) = fetch_fcm_access_token(account).await?;
+    let cache_secs = ttl
+        .saturating_sub(FCM_TOKEN_REFRESH_MARGIN_SECS)
+        .clamp(60, FCM_TOKEN_MAX_CACHE_SECS);
+    let mut cache = fcm_token_cache().lock().await;
+    cache.insert(
+        cache_key,
+        CachedFcmToken {
+            access_token: token.clone(),
+            expires_at: now.saturating_add(cache_secs),
+        },
+    );
+    Ok((token, false))
+}
+
 async fn fetch_fcm_access_token(
     account: &FcmServiceAccount,
-) -> Result<String, Box<dyn Error + Send + Sync>> {
+) -> Result<(String, u64), Box<dyn Error + Send + Sync>> {
     let now = unix_now()?;
     let claims = GoogleServiceAccountClaims {
         iss: &account.client_email,
@@ -423,7 +608,7 @@ async fn fetch_fcm_access_token(
         aud: &account.token_uri,
         scope: "https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/cloud-platform",
         iat: now,
-        exp: now + 3600,
+        exp: now + FCM_TOKEN_DEFAULT_TTL_SECS,
     };
     let jwt = encode(
         &Header::new(Algorithm::RS256),
@@ -431,7 +616,7 @@ async fn fetch_fcm_access_token(
         &EncodingKey::from_rsa_pem(account.private_key.as_bytes())?,
     )?;
 
-    let response = reqwest::Client::new()
+    let response = shared_fcm_client()?
         .post(&account.token_uri)
         .form(&[
             ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
@@ -445,7 +630,10 @@ async fn fetch_fcm_access_token(
         return Err(format!("Failed to fetch FCM access token: {}", body).into());
     }
     let token = serde_json::from_str::<FcmTokenResponse>(&body)?;
-    Ok(token.access_token)
+    Ok((
+        token.access_token,
+        token.expires_in.unwrap_or(FCM_TOKEN_DEFAULT_TTL_SECS),
+    ))
 }
 
 fn resolve_apns_api_base_url_values(
@@ -503,8 +691,22 @@ fn load_secret_value(raw: Option<&str>) -> Result<Option<String>, Box<dyn Error 
         return Ok(None);
     }
     let path = Path::new(trimmed);
-    if path.exists() {
-        return Ok(Some(fs::read_to_string(path)?));
+    if let Ok(metadata) = fs::metadata(path) {
+        if metadata.is_file() {
+            let modified = metadata.modified().ok();
+            if let Ok(cache) = secret_file_cache().lock() {
+                if let Some((cached_mtime, cached_value)) = cache.get(trimmed) {
+                    if *cached_mtime == modified {
+                        return Ok(Some(cached_value.clone()));
+                    }
+                }
+            }
+            let content = fs::read_to_string(path)?;
+            if let Ok(mut cache) = secret_file_cache().lock() {
+                cache.insert(trimmed.to_string(), (modified, content.clone()));
+            }
+            return Ok(Some(content));
+        }
     }
     Ok(Some(trimmed.to_string()))
 }
@@ -639,6 +841,27 @@ mod tests {
             json!({"disposition": "fcm_transport_failed"})
         );
         assert_not_logged(secret);
+    }
+
+    #[test]
+    fn apns_jwt_cache_reuses_token_for_same_key_and_rotates_for_new_key() {
+        use p256::pkcs8::EncodePrivateKey;
+
+        let pem_a = p256::SecretKey::random(&mut rand::thread_rng())
+            .to_pkcs8_pem(Default::default())
+            .unwrap()
+            .to_string();
+        let pem_b = p256::SecretKey::random(&mut rand::thread_rng())
+            .to_pkcs8_pem(Default::default())
+            .unwrap()
+            .to_string();
+
+        let first = super::get_or_sign_apns_jwt("TEAM1", "KEY1", &pem_a).unwrap();
+        let second = super::get_or_sign_apns_jwt("TEAM1", "KEY1", &pem_a).unwrap();
+        let rotated = super::get_or_sign_apns_jwt("TEAM1", "KEY1", &pem_b).unwrap();
+
+        assert_eq!(first, second, "APNs JWT should be cached within TTL");
+        assert_ne!(first, rotated, "APNs JWT cache must separate distinct keys");
     }
 
     #[test]
