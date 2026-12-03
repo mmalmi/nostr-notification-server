@@ -48,7 +48,6 @@ pub(super) struct NamedSnapshot {
     directory: String,
     relays: Vec<String>,
     endpoint: Url,
-    http: reqwest::Client,
 }
 
 impl NamedSnapshot {
@@ -101,15 +100,11 @@ impl NamedSnapshot {
                 .map_err(|_| "invalid Blossom path")?
                 .push("");
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()?;
         Ok(Self {
             name: format!("{publisher}/{tree}"),
             directory: directory.to_owned(),
             relays,
             endpoint,
-            http,
         })
     }
 
@@ -153,9 +148,17 @@ impl NamedSnapshot {
         if let Some(current) = previous.filter(|current| current.cid == cid) {
             return Ok((current.clone(), None));
         }
+        // Build the HTTP client inside the active Tokio runtime (only when a new
+        // snapshot CID actually needs downloading) so connection drivers never
+        // cross between startup and main runtimes.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(60))
+            .build()?;
         let tree = HashTree::new(HashTreeConfig::new(Arc::new(BlossomReader {
             endpoint: self.endpoint.clone(),
-            http: self.http.clone(),
+            http,
         })));
         let root = if self.directory.is_empty() {
             cid.clone()
@@ -247,33 +250,24 @@ struct BlossomReader {
 #[async_trait]
 impl Store for BlossomReader {
     async fn get(&self, hash: &Hash) -> std::result::Result<Option<Vec<u8>>, StoreError> {
-        let error = |e: reqwest::Error| StoreError::Other(e.without_url().to_string());
         let url = self
             .endpoint
             .join(&format!("{}.bin", to_hex(hash)))
             .map_err(|e| StoreError::Other(e.to_string()))?;
-        let mut response = self.http.get(url).send().await.map_err(error)?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        response.error_for_status_ref().map_err(error)?;
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_BLOCK_BYTES as u64)
-        {
-            return Err(StoreError::Other("oversize Hashtree block".into()));
-        }
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(error)? {
-            if chunk.len() > MAX_BLOCK_BYTES - data.len() {
-                return Err(StoreError::Other("oversize Hashtree block".into()));
+        let mut last_error = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
             }
-            data.extend_from_slice(&chunk);
+            match self.fetch_block_once(hash, &url).await {
+                Ok(result) => return Ok(result),
+                Err((error, retryable)) if retryable && attempt < 2 => {
+                    last_error = Some(error);
+                }
+                Err((error, _)) => return Err(error),
+            }
         }
-        if !hashtree_core::verify(hash, &data) {
-            return Err(StoreError::Other("invalid Hashtree block digest".into()));
-        }
-        Ok(Some(data))
+        Err(last_error.unwrap_or_else(|| StoreError::Other("Hashtree block fetch failed".into())))
     }
     async fn has(&self, hash: &Hash) -> std::result::Result<bool, StoreError> {
         Ok(self.get(hash).await?.is_some())
@@ -283,6 +277,49 @@ impl Store for BlossomReader {
     }
     async fn delete(&self, _: &Hash) -> std::result::Result<bool, StoreError> {
         Err(StoreError::Other("read-only".into()))
+    }
+}
+
+impl BlossomReader {
+    async fn fetch_block_once(
+        &self,
+        hash: &Hash,
+        url: &Url,
+    ) -> std::result::Result<Option<Vec<u8>>, (StoreError, bool)> {
+        let reqwest_err = |e: reqwest::Error| {
+            let retryable = e.is_timeout()
+                || e.is_connect()
+                || e.is_body()
+                || e.is_decode()
+                || e.status()
+                    .is_some_and(|s| s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS);
+            (StoreError::Other(e.without_url().to_string()), retryable)
+        };
+        let mut response = self.http.get(url.clone()).send().await.map_err(reqwest_err)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        response.error_for_status_ref().map_err(reqwest_err)?;
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_BLOCK_BYTES as u64)
+        {
+            return Err((StoreError::Other("oversize Hashtree block".into()), false));
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(reqwest_err)? {
+            if chunk.len() > MAX_BLOCK_BYTES - data.len() {
+                return Err((StoreError::Other("oversize Hashtree block".into()), false));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        if !hashtree_core::verify(hash, &data) {
+            return Err((
+                StoreError::Other("invalid Hashtree block digest".into()),
+                false,
+            ));
+        }
+        Ok(Some(data))
     }
 }
 
